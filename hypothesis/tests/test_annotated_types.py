@@ -231,3 +231,19 @@ assert typing.get_args(d.NaiveDatetime)[1] == annotated_types.Timezone(None)
 assert typing.get_args(d.AwareDatetime)[1] == annotated_types.Timezone(...)
 """
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def bounded_square(faces: Annotated[int, at.Ge(1), at.Le(12)]) -> int:
+    return faces**2
+
+
+def test_ghostwriter_imports_what_annotated_types_bounds_need():
+    pytest.importorskip("black")
+    from hypothesis.extra import ghostwriter
+
+    # The bounds become .filter(functools.partial(le, 1)) in the strategy repr,
+    # and the annotation shows annotated_types.Ge(ge=1): both need imports.
+    source_code = ghostwriter.fuzz(bounded_square)
+    namespace = {}
+    exec(source_code, namespace)
+    namespace["test_fuzz_bounded_square"]()

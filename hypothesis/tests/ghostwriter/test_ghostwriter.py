@@ -11,8 +11,10 @@
 import ast
 import builtins
 import enum
+import functools
 import inspect
 import json
+import operator
 import re
 import socket
 import subprocess
@@ -21,11 +23,12 @@ import time
 import unittest
 import unittest.mock
 from collections.abc import KeysView, Sequence, Sized, ValuesView
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from textwrap import dedent
 from types import FunctionType, ModuleType
-from typing import Any, ForwardRef, TypeVar
+from typing import Annotated, Any, ForwardRef, TypeVar
 
 import attr
 import click
@@ -34,7 +37,7 @@ import pytest
 from hypothesis import HealthCheck, assume, settings
 from hypothesis.errors import InvalidArgument, Unsatisfiable
 from hypothesis.extra import cli, ghostwriter
-from hypothesis.strategies import builds, from_type, just, lists
+from hypothesis.strategies import builds, from_type, integers, just, lists
 from hypothesis.strategies._internal.core import from_regex
 from hypothesis.strategies._internal.lazy import LazyStrategy
 
@@ -484,6 +487,24 @@ def test_unrepr_identity_elem():
             from_regex(".+"),
             set(),
         ),
+        # a functools.partial needs functools, and the imports of what it wraps
+        (
+            builds(enum.Enum).map(functools.partial(map, Decimal)),
+            {
+                ("enum", "Enum"),
+                "functools",
+                ("builtins", "map"),
+                ("decimal", "Decimal"),
+            },
+        ),
+        # filters shown in the repr are imported even when they were rewritten
+        # into the bounds of the unwrapped strategy, as for annotated-types bounds
+        (
+            integers()
+            .filter(functools.partial(operator.le, 1))
+            .filter(functools.partial(operator.ge, 12)),
+            {"functools", ("operator", "le"), ("operator", "ge")},
+        ),
     ],
 )
 def test_get_imports_for_strategy(strategy, imports):
@@ -578,6 +599,11 @@ class ForwardRefA:
 T = TypeVar("T")
 
 
+@dataclass
+class Bound:
+    value: int
+
+
 @pytest.mark.parametrize(
     "parameter, type_name",
     [
@@ -596,6 +622,17 @@ T = TypeVar("T")
         # An unparametrized generic like `list[T]`, where `T` is an unbound
         # TypeVar, is treated the same as the bare `list` type.
         (list[T], ghostwriter._AnnotationData("list", set())),
+        # `Annotated` metadata are written with the module of their class, or as
+        # literals; metadata whose repr isn't a call of their class drop the annotation.
+        (
+            Annotated[int, Bound(1), "doc"],
+            ghostwriter._AnnotationData(
+                "typing.Annotated[int, test_ghostwriter.Bound(value=1), 'doc']",
+                {"typing", "test_ghostwriter"},
+            ),
+        ),
+        (Annotated[int, object()], None),
+        (Annotated[int, re.compile("a")], None),
         # ForwardRef.evaluate() logic is new in 3.14
         *(
             []

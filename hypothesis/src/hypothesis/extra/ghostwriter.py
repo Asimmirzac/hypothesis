@@ -75,6 +75,7 @@ import ast
 import builtins
 import contextlib
 import enum
+import functools
 import inspect
 import os
 import re
@@ -89,6 +90,7 @@ from string import ascii_lowercase
 from textwrap import dedent, indent
 from types import EllipsisType
 from typing import (
+    Annotated,
     Any,
     Final,
     ForwardRef,
@@ -597,6 +599,13 @@ def _imports_for_object(obj):
         return {"re"}
     if isinstance(obj, st.SearchStrategy):
         return _imports_for_strategy(obj)
+    if isinstance(obj, functools.partial):
+        # e.g. the functools.partial(operator.le, 1) filters from annotated-types bounds
+        return {"functools"}.union(
+            _imports_for_object(obj.func),
+            *map(_imports_for_object, obj.args),
+            *map(_imports_for_object, obj.keywords.values()),
+        )
     if isinstance(obj, getattr(sys.modules.get("numpy"), "dtype", ())):
         return {("numpy", "dtype")}
     try:
@@ -617,10 +626,17 @@ def _imports_for_object(obj):
 
 
 def _imports_for_strategy(strategy):
+    # The repr of a lazy strategy shows its own .map() and .filter() calls, which
+    # can differ from those of the unwrapped strategy, e.g. after rewriting a filter.
+    transform_imports = set()
+    if isinstance(strategy, LazyStrategy):
+        for _, fn, _ in strategy._transformations:
+            transform_imports |= _imports_for_object(fn)
+
     # If we have a lazy from_type strategy, because unwrapping it gives us an
     # error or invalid syntax, import that type and we're done.
     if isinstance(strategy, LazyStrategy):
-        imports = {
+        imports = transform_imports | {
             imp
             for arg in set(strategy._LazyStrategy__args)
             | set(strategy._LazyStrategy__kwargs.values())
@@ -632,7 +648,7 @@ def _imports_for_strategy(strategy):
             module = _get_module(strategy.function).replace("._array_helpers", ".numpy")
             return {(module, strategy.function.__name__)} | imports
 
-    imports = set()
+    imports = transform_imports
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SmallSearchSpaceWarning)
         strategy = unwrap_strategies(strategy)
@@ -1024,6 +1040,18 @@ def _parameter_to_annotation(parameter: Any) -> _AnnotationData | None:
         arg_type_names, new_imports = joined
         return _AnnotationData("[{}]".format(", ".join(arg_type_names)), new_imports)
 
+    if get_origin(parameter) is Annotated:
+        # The metadata are objects rather than types, e.g. annotated_types.Ge(ge=1),
+        # and need not be hashable, so this is handled before looking up the name.
+        base, *metadata = get_args(parameter)
+        return _join_generics(
+            ("typing.Annotated", {"typing"}),
+            [
+                _parameter_to_annotation(base),
+                *map(_annotation_metadata_to_annotation, metadata),
+            ],
+        )
+
     if isinstance(parameter, type):
         if parameter.__module__ == "builtins":
             return _AnnotationData(
@@ -1075,6 +1103,23 @@ def _parameter_to_annotation(parameter: Any) -> _AnnotationData | None:
             (_parameter_to_annotation(arg_type) for arg_type in arg_types),
         )
     return origin_annotation
+
+
+def _annotation_metadata_to_annotation(metadata: Any) -> _AnnotationData | None:
+    # Only a repr that is valid syntax can be written; if it starts with the name of
+    # the class, qualify that with the module so the class can be imported.
+    text = repr(metadata)
+    try:
+        compile(text, "<string>", "eval")
+    except (SyntaxError, ValueError):
+        return None
+    cls = type(metadata)
+    if cls.__module__ == "builtins":
+        return _AnnotationData(text, set())
+    if not text.startswith(f"{cls.__qualname__}("):
+        return None
+    module = _get_module(cls)
+    return _AnnotationData(f"{module}.{text}", {module})
 
 
 def _are_annotations_used(*functions: Callable) -> bool:
